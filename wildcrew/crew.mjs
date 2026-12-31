@@ -1,4 +1,6 @@
-// Standalone local Gateway client; upstream owns agents, tools and model routing.
+// Standalone local client. Default backend: direct loopback Ollama
+// (qwen3.6:35b-coding @ 127.0.0.1:11434). OpenClaw Gateway backend is used
+// only when WILDCREW_BACKEND=gateway, or token+model are both set.
 import {mkdir,readFile,rename,open,unlink} from "node:fs/promises";
 import {resolve,join} from "node:path";
 import {randomUUID,createHash} from "node:crypto";
@@ -15,9 +17,30 @@ export function validate(spec){
  if(!Number.isInteger(spec.concurrency)||spec.concurrency<1||spec.concurrency>8)throw Error("concurrency must be 1–8");
  return spec;
 }
+
+const preDispatch=msg=>Object.assign(Error(msg),{preDispatch:true});
+const isConnRefused=e=>e?.cause?.code==="ECONNREFUSED"||e?.code==="ECONNREFUSED";
+export async function ollamaCall({agent,session,prompt,model="qwen3.6:35b-coding",baseUrl="http://127.0.0.1:11434"}){
+ if(!/^[a-z][a-z0-9-]{0,39}$/.test(agent)||typeof model!=="string"||!model||/cloud/i.test(model))throw preDispatch("explicit local Ollama model required");
+ let url;try{url=new URL(baseUrl)}catch{throw preDispatch("invalid Ollama base URL")}
+ if(url.protocol!=="http:"||!["127.0.0.1","localhost","::1"].includes(url.hostname))throw preDispatch("Ollama base URL must be loopback http");
+ let r;
+ try{r=await fetch(url.origin+"/api/chat",{method:"POST",redirect:"error",signal:AbortSignal.timeout(300000),headers:{"content-type":"application/json"},body:JSON.stringify({model,stream:false,think:false,messages:[{role:"system",content:"You are the WildCrew "+agent+" agent. Session "+session},{role:"user",content:prompt}]})})}
+ catch(e){if(isConnRefused(e))throw preDispatch("Ollama not reachable at "+url.origin+" (connection refused; nothing dispatched)");throw e}
+ if(!r.ok)throw Error("Ollama HTTP "+r.status);
+ const p=await r.json(),answer=p.message?.content;
+ if(typeof answer!=="string"||!answer.trim()||answer.length>64000)throw Error("invalid result");
+ return {answer,responseId:null,usage:{promptTokens:p.prompt_eval_count??null,completionTokens:p.eval_count??null},backend:"ollama",model:p.model??model};
+}
+export function selectCall(env=process.env){
+ const backend=env.WILDCREW_BACKEND??((env.WILDCREW_GATEWAY_TOKEN&&env.WILDCREW_MODEL)?"gateway":"ollama");
+ if(backend==="ollama"){const model=env.WILDCREW_OLLAMA_MODEL??env.WILDCREW_MODEL?.replace(/^ollama\//,"")??"qwen3.6:35b-coding";const baseUrl=env.WILDCREW_OLLAMA_URL??"http://127.0.0.1:11434";return args=>ollamaCall({...args,model,baseUrl})}
+ if(backend==="gateway"){if(!env.WILDCREW_GATEWAY_TOKEN||!env.WILDCREW_MODEL)throw preDispatch("WILDCREW_BACKEND=gateway requires WILDCREW_GATEWAY_TOKEN and WILDCREW_MODEL=ollama/<model>");return args=>gatewayCall({...args,port:Number(env.WILDCREW_PORT??30728),token:env.WILDCREW_GATEWAY_TOKEN,model:env.WILDCREW_MODEL})}
+ throw preDispatch("WILDCREW_BACKEND must be ollama or gateway");
+}
 export async function gatewayCall({port,token,agent,session,prompt,model}){
- if(!token||!Number.isInteger(port)||port<1||port>65535||!/^[a-z][a-z0-9-]{0,39}$/.test(agent)||typeof model!=="string"||!model.startsWith("ollama/")||/cloud/i.test(model))throw Error("explicit local model and gateway auth required");
- const r=await fetch("http://127.0.0.1:"+port+"/v1/chat/completions",{method:"POST",redirect:"error",signal:AbortSignal.timeout(180000),headers:{authorization:"Bearer "+token,"content-type":"application/json","x-openclaw-session-key":session,"x-openclaw-model":model},body:JSON.stringify({model:"openclaw/"+agent,messages:[{role:"user",content:prompt}],stream:false})});
+ if(!token||!Number.isInteger(port)||port<1||port>65535||!/^[a-z][a-z0-9-]{0,39}$/.test(agent)||typeof model!=="string"||!model.startsWith("ollama/")||/cloud/i.test(model))throw preDispatch("explicit local model and gateway auth required");
+ let r;try{r=await fetch("http://127.0.0.1:"+port+"/v1/chat/completions",{method:"POST",redirect:"error",signal:AbortSignal.timeout(180000),headers:{authorization:"Bearer "+token,"content-type":"application/json","x-openclaw-session-key":session,"x-openclaw-model":model},body:JSON.stringify({model:"openclaw/"+agent,messages:[{role:"user",content:prompt}],stream:false})})}catch(e){if(isConnRefused(e))throw preDispatch("Gateway not reachable at 127.0.0.1:"+port+" (connection refused; nothing dispatched)");throw e}
  if(!r.ok)throw Error("gateway HTTP "+r.status);
  const p=await r.json(),answer=p.choices?.[0]?.message?.content;
  if(typeof answer!=="string"||!answer.trim()||answer.length>64000)throw Error("invalid result");
@@ -51,27 +74,28 @@ export async function run(spec,dir,call){
   await save();
   let queue=Promise.resolve();
   const persist=fn=>{const next=queue.then(async()=>{fn();await save()});queue=next;return next};
-  const pending=spec.tasks.filter(t=>state.tasks[t.id].status==="pending");
+  const pending=spec.tasks.filter(t=>["pending","failed"].includes(state.tasks[t.id].status));
   let cursor=0;
   async function worker(){
    while(cursor<pending.length){const t=pending[cursor++],r=state.tasks[t.id],session="agent:"+t.agent+":wildcrew-"+state.id+"-"+t.id;
     await persist(()=>{r.status="inflight";r.session=session;r.started=new Date().toISOString()});
     let result;
     try{result=await call({agent:t.agent,session,prompt:"Objective: "+spec.objective+"\nTask: "+t.instruction+"\nReturn concise evidence and limitations."})}
-    catch(e){await persist(()=>{r.status="uncertain";r.error=String(e.message).slice(0,300)});continue}
-    await persist(()=>{r.status="collected";r.result=result;r.digest=digest(JSON.stringify(result));r.finished=new Date().toISOString()});
+    catch(e){await persist(()=>{r.status=e.preDispatch?"failed":"uncertain";r.error=String(e.message).slice(0,300)});continue}
+    await persist(()=>{r.status="collected";delete r.error;r.result=result;r.digest=digest(JSON.stringify(result));r.finished=new Date().toISOString()});
    }
   }
   const settled=await Promise.allSettled(Array.from({length:Math.min(spec.concurrency,pending.length)},worker));
   if(settled.some(x=>x.status==="rejected"))throw Error("durable state write failed");
-  state.status=Object.values(state.tasks).every(t=>t.status==="collected")?"results_collected":"needs_reconciliation";
+  const st=Object.values(state.tasks).map(t=>t.status);state.status=st.every(x=>x==="collected")?"results_collected":st.includes("uncertain")?"needs_reconciliation":"failed";
   await save();return state;
  }finally{await fd.close();await unlink(lock)}
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  const [specPath,dir]=process.argv.slice(2);if(!specPath||!dir)throw Error("Usage: node crew.mjs mission.json state-directory");
  const spec=JSON.parse(await readFile(specPath,"utf8"));
- const state=await run(spec,resolve(dir),args=>gatewayCall({...args,port:Number(process.env.WILDCREW_PORT??30728),token:process.env.WILDCREW_GATEWAY_TOKEN,model:process.env.WILDCREW_MODEL}));
- console.log(JSON.stringify({id:state.id,status:state.status,tasks:Object.fromEntries(Object.entries(state.tasks).map(([k,v])=>[k,v.status]))}));
+ const call=selectCall();
+ const state=await run(spec,resolve(dir),call);
+ console.log(JSON.stringify({id:state.id,status:state.status,tasks:Object.fromEntries(Object.entries(state.tasks).map(([k,v])=>[k,v.status])),answers:Object.fromEntries(Object.entries(state.tasks).map(([k,v])=>[k,v.result?.answer??null])),errors:Object.fromEntries(Object.entries(state.tasks).map(([k,v])=>[k,v.error??null]))},null,2));
  if(state.status!=="results_collected")process.exitCode=1;
 }
